@@ -183,10 +183,21 @@ __device__ inline int FindMinIndex(const float* values, const int n) {
 }
 
 // convert Probability Density Function (PDF) to Cumulative Distribution Function (CDF)
-__device__ inline void PDF2CDF(float* probs, const int numProbs) {
+__device__ inline void PDF2CDF(float* probs, const int numProbs, bool uniformFallback) {
 	float probSum = 0.f;
 	for (int i = 0; i < numProbs; ++i)
 		probSum += probs[i];
+	if (probSum == 0.f) {
+		// Native patches used to fall through to the last view when all
+		// weights were zero. Preserve that selection without dividing by zero.
+		if (!uniformFallback) {
+			probs[numProbs-1] = 1.f;
+			return;
+		}
+		for (int i = 0; i < numProbs; ++i)
+			probs[i] = 1.f;
+		probSum = float(numProbs);
+	}
 	const float invProbSum = 1.f / probSum;
 	float sumProb = 0.f;
 	for (int i = 0; i < numProbs-1; ++i) {
@@ -289,6 +300,7 @@ __device__ inline float ComputeBilateralWeight(int xDist, int yDist, float pix, 
 // ScorePlane call (eliminates ~13*nNumViews redundant ref tex2D fetches and
 // 25*13*nNumViews bilateral-weight evaluations per pixel).
 struct RefPatchCache {
+	int scale;                            // reference and target grid spacing multiplier
 	float weight[N_PATCH_SAMPLES];        // bilateral weight per patch sample
 	float weightRefPix[N_PATCH_SAMPLES];  // weight * refPix per sample
 	float sumRef;                         // Σ weight * refPix
@@ -307,6 +319,75 @@ __device__ inline float FetchRefTexel(const ImagePixels refImage, int x, int y)
 		return tex2D<float>(refImage, x + 0.5f, y + 0.5f);
 }
 
+// A low-contrast gradient survives 2x2 averaging. Keep it at native resolution
+// unless at least half the blocks are constant or the residual dominates.
+__device__ inline bool IsFlatPatch(const ImagePixels image, const Point2i& p, float center)
+{
+	int constantBlocks = 0;
+	float residual = 0.f, sum = 0.f, sumSq = 0.f;
+	for (int y = -nSizeHalfWindow; y < nSizeHalfWindow; y += 2) {
+		for (int x = -nSizeHalfWindow; x < nSizeHalfWindow; x += 2) {
+			// Tile the four quadrants, omitting the center row and column.
+			const int u = p.x()+x+(x>=0), v = p.y()+y+(y>=0);
+			const float a = FetchRefTexel<MODEL_PINHOLE>(image, u, v) - center;
+			const float b = FetchRefTexel<MODEL_PINHOLE>(image, u+1, v) - center;
+			const float c = FetchRefTexel<MODEL_PINHOLE>(image, u, v+1) - center;
+			const float d = FetchRefTexel<MODEL_PINHOLE>(image, u+1, v+1) - center;
+			constantBlocks += a == b && a == c && a == d;
+			const float s = a+b+c+d, q = a*a+b*b+c*c+d*d;
+			sum += s;
+			sumSq += q;
+			residual += q - 0.25f*Square(s);
+		}
+	}
+	constexpr int blocks = nSizeHalfWindow*nSizeHalfWindow, count = 4*blocks;
+	return constantBlocks >= blocks/2 ||
+		(residual >= 0.5f*(sumSq-Square(sum)/count) && residual >= count*Square(0.25f*g_params.flatRange));
+}
+
+// Keep the 25 samples. Widen their spacing only when the native patch is
+// uninformative. Without a local depth prior, a single edge is ambiguous.
+__device__ inline int PatchScale(const ImagePixels image, const Point2i& p, bool hasPrior)
+{
+	int edgeScale = 0, edgeCount = 0;
+	const float center = FetchRefTexel<MODEL_PINHOLE>(image, p.x(), p.y());
+	const int border = min(min(p.x(),p.y()), min(g_cameras[0].size.x()-1-p.x(), g_cameras[0].size.y()-1-p.y()));
+	// Generate 1, 2, 4, 8, 12 arithmetically. An indexed array grew the
+	// initialization kernel's stack even with adaptive support off (sm_61).
+	// Reserve the widest grid (48 pixels each way) for two-sided support.
+	for (int scale = 1; scale <= 12; scale += min(scale, 4)) {
+		if (scale > 1 && nSizeHalfWindow*scale > border)
+			break;
+		float lo = center, hi = center;
+		bool opposed = false;
+		for (int i = -nSizeHalfWindow; i <= nSizeHalfWindow; i += nSizeStep) {
+			for (int j = -nSizeHalfWindow; j <= nSizeHalfWindow; j += nSizeStep) {
+				const float value = FetchRefTexel<MODEL_PINHOLE>(image, p.x()+j*scale, p.y()+i*scale);
+				lo = min(lo, value);
+				hi = max(hi, value);
+				if (scale == 1 && hi-lo > g_params.flatRange)
+					return 1;
+				// A diagonal edge may cover all four half-planes. Require a pair
+				// across the center on the same line instead.
+				if (scale > 1 && !opposed && (i > 0 || (i == 0 && j > 0)) && fabsf(value-center) > g_params.flatRange)
+					opposed = fabsf(FetchRefTexel<MODEL_PINHOLE>(image, p.x()-j*scale, p.y()-i*scale)-center) > g_params.flatRange;
+			}
+		}
+		if (scale == 1) {
+			if (hi > lo && !IsFlatPatch(image, p, center))
+				return 1;
+		} else if (hi-lo > 2.f*g_params.flatRange) {
+			if (opposed)
+				return scale;
+			// The edge may barely touch the first grid. With a prior, take the
+			// next grid with contrast if available, still preferring an opposed pair.
+			if (hasPrior && scale <= 8 && ++edgeCount <= 2)
+				edgeScale = scale;
+		}
+	}
+	return -edgeScale;
+}
+
 template <int MODEL>
 __device__ inline void ComputeRefPatchCache(const ImagePixels refImage, const Point2i& p, RefPatchCache& cache)
 {
@@ -317,7 +398,7 @@ __device__ inline void ComputeRefPatchCache(const ImagePixels refImage, const Po
 	for (int i = -nSizeHalfWindow; i <= nSizeHalfWindow; i += nSizeStep) {
 		#pragma unroll
 		for (int j = -nSizeHalfWindow; j <= nSizeHalfWindow; j += nSizeStep) {
-			const float refPix = FetchRefTexel<MODEL>(refImage, p.x() + j, p.y() + i);
+			const float refPix = FetchRefTexel<MODEL>(refImage, p.x() + j*cache.scale, p.y() + i*cache.scale);
 			#if nSizeHalfWindow == 4
 			const float w = ComputeBilateralWeight4(idx, refPix, refCenterPix);
 			#else
@@ -450,6 +531,27 @@ __device__ __forceinline__ bool SampleExactPatch(const RefPatchCache& cache, con
 	return true;
 }
 
+// For a pinhole reference the maximum dot product over the square occurs at
+// a corner. All the rays must face the plane, including during propagation.
+__device__ inline bool PatchFacesPlane(const Matrix3& F, const Point3& normal, float radius)
+{
+	return normal.dot(F.col(2)) + radius*(fabsf(normal.dot(F.col(0))) + fabsf(normal.dot(F.col(1)))) < 0.f;
+}
+
+// The homography is affine before division. Its four corners suffice to exclude
+// a patch behind the camera or sampling clamped copies of the border texels.
+__device__ inline bool PatchInside(const Matrix3& M, const Camera& camera, float radius)
+{
+	#pragma unroll
+	for (int i = 0; i < 4; ++i) {
+		const Point3 q = M * Point3(i&1 ? radius : -radius, i&2 ? radius : -radius, 1.f);
+		if (!(q.z() > 0.f && q.x() >= 0.f && q.y() >= 0.f &&
+			q.x() <= (camera.size.x()-1)*q.z() && q.y() <= (camera.size.y()-1)*q.z()))
+			return false;
+	}
+	return true;
+}
+
 // photometric score of the plane against a neighbor view of any camera model: the patch warp
 // M = trg.PixelHomography(H*r0)*H*F (DepthGeometry.h PlanePatchWarp), F the reference ray frame at p
 // and H*F = R*F + t*(n^T*F)/(n.X); into an equirectangular target the tangent-plane warp (Method B)
@@ -500,8 +602,11 @@ __device__ __forceinline__ float ScorePlane(const RefPatchCache& cache, RefPixel
 		const float ptY = center.y() * invZ;
 		if (ptX >= trgCamera.size.x() || ptX < 0.f || ptY >= trgCamera.size.y() || ptY < 0.f)
 			return fBadCost;
-		const Point3 X = M * Point3(float(-nSizeHalfWindow), float(-nSizeHalfWindow), 1.f);
-		SampleWarpedPatch(cache, trgImage, X, M.col(0) * float(nSizeStep), M.col(1) * float(nSizeStep), 0.5f, 0.5f, sums);
+		const float radius = float(nSizeHalfWindow*cache.scale), step = float(nSizeStep*cache.scale);
+		if (cache.scale > 1 && (!PatchFacesPlane(ref.F, normal, radius) || !PatchInside(M, trgCamera, radius)))
+			return fBadCost;
+		const Point3 X = M * Point3(-radius, -radius, 1.f);
+		SampleWarpedPatch(cache, trgImage, X, M.col(0) * step, M.col(1) * step, 0.5f, 0.5f, sums);
 	}
 	return ScoreNCC(cache, sums, plane.w(), lowDepth);
 }
@@ -682,6 +787,11 @@ __device__ __forceinline__ void ProcessPixel(const ImagePixels* images, const Im
 		lowDepth = lowDepths[idx];
 	// reference-patch state is invariant across views and hypotheses; cache once
 	RefPatchCache refCache;
+	refCache.scale = MODEL == MODEL_PINHOLE && g_params.patchScales ? g_params.patchScales[idx] : 1;
+	// A single edge cannot refine its own depth. Keep the sparse plane scored
+	// at initialization, including the geometric checks on later passes.
+	if (refCache.scale <= 0)
+		return;
 	ComputeRefPatchCache<MODEL>(images[0], p, refCache);
 	RefPixel<MODEL> ref(p);
 
@@ -731,6 +841,9 @@ __device__ __forceinline__ void ProcessPixel(const ImagePixels* images, const Im
 			}
 		}
 		if (bestConf < FLT_MAX) {
+			// The first four directions also feed the normal fit at the immediate neighbors.
+			if (g_params.patchScales && posId < 4 && !g_params.patchScales[neighborPositions[posId]])
+				continue;
 			valid[posId] = true;
 			positions[posId] = Point2Idx(bestNx, width);
 			neighborDepths[posId] = MultiViewScoreNeighborPlane<GEOM, MODEL>(refCache, ref, images, depthImages, p, bestNx, LoadPlaneLDG(&planes[positions[posId]]), lowDepth, costArray[posId]);
@@ -771,7 +884,10 @@ __device__ __forceinline__ void ProcessPixel(const ImagePixels* images, const Im
 			samplingProbs[imgId] = 0.f;
 		}
 	}
-	PDF2CDF(samplingProbs, nNumViews);
+	// Every voting neighbor contributes to every prior. Only widen the
+	// fallback for an expanded grid or when no near neighbor could vote.
+	const bool uniformFallback = g_params.patchScales && (refCache.scale > 1 || viewSelectionPriors[0] == 0.f);
+	PDF2CDF(samplingProbs, nNumViews, uniformFallback);
 	unsigned viewWeights[MAX_VIEWS] = {};
 	for (int sample = 0; sample < NUM_SAMPLES; ++sample) {
 		const float randProb = curand_uniform(randState);
@@ -906,6 +1022,64 @@ __device__ void ProcessPixelPinhole(const ImagePixels* images, const ImagePixels
 	ProcessPixel<GEOM, MODEL_PINHOLE>(images, depthImages, planes, lowDepths, costs, randStates, selectedViews, p, iter);
 }
 
+// A single edge also matches its continuation into empty space. Only test
+// a plane supported by sparse tracks around p. Use the smallest neighborhood
+// with a consistent fit so a distant surface cannot pull the edge across a step.
+__device__ inline bool SparsePlane(const Point2i& p, const Matrix3& F, int radius, Point4& plane)
+{
+	const int width = g_cameras[0].size.x();
+	for (int r = 2*nSizeHalfWindow; r <= radius; r *= 2) {
+		// Inverse pinhole depth is affine in pixel offsets. Solve the normal
+		// equations for (x,y,1). Each sparse point projects to a 2x2 block.
+		Matrix3 A(Matrix3::Zero());
+		Point3 b(Point3::Zero());
+		for (int y = -r; y <= r; y += 2) {
+			for (int x = -r; x <= r; x += 2) {
+				const float z = g_params.sparseDepths[(p.y()+y)*width+p.x()+x];
+				if (z <= 0.f)
+					continue;
+				const Point3 q(float(x), float(y), 1.f);
+				A += q*q.transpose();
+				b += q/z;
+			}
+		}
+		// At least one redundant observation, and a non-degenerate 2D layout.
+		const float count = A(2,2);
+		if (count < 4 || !(A.determinant() > 1e-4f*A(0,0)*A(1,1)*count))
+			continue;
+		const Point3 a(A.inverse()*b);
+		const float depth = 1.f/a.z();
+		if (!(depth >= g_params.fDepthMin && depth <= g_params.fDepthMax))
+			continue;
+		float error = 0.f;
+		int quadrants = 0;
+		for (int y = -r; y <= r; y += 2) {
+			for (int x = -r; x <= r; x += 2) {
+				const float z = g_params.sparseDepths[(p.y()+y)*width+p.x()+x];
+				if (z <= 0.f)
+					continue;
+				const float residual = fabsf(z*(a.x()*x+a.y()*y+a.z()) - 1.f);
+				error += residual;
+				if (residual > g_params.depthTolerance)
+					continue;
+				// Bits TL, TR, BL, BR. Only an observation on an axis can
+				// support both sides of it. A margin can bridge an unobserved edge.
+				const int cols = (x <= 0 ? 5 : 0) | (x >= 0 ? 10 : 0);
+				const int rows = (y <= 0 ? 3 : 0) | (y >= 0 ? 12 : 0);
+				quadrants |= cols & rows;
+			}
+		}
+		if (quadrants != 15 || error > count*g_params.depthTolerance)
+			continue;
+		// Recover the camera-space normal pointing toward the camera: F^T n = -a.
+		const float x = -a.x()/F(0,0), y = -a.y()/F(1,1);
+		plane.topLeftCorner<3,1>() = Point3(x, y, -a.z()-x*F(0,2)-y*F(1,2)).normalized();
+		plane.w() = depth;
+		return true;
+	}
+	return false;
+}
+
 // compute the score of the current plane estimate
 template <bool GEOM, int MODEL>
 __device__ __forceinline__ void InitializePixelScore(const ImagePixels *images, const ImagePixels* depthImages, Point4* planes, const float* lowDepths, float* costs, RandState* randStates, unsigned* selectedViews, const Point2i& p)
@@ -928,9 +1102,24 @@ __device__ __forceinline__ void InitializePixelScore(const ImagePixels *images, 
 	if (g_params.bLowResProcessed)
 		lowDepth = lowDepths[idx];
 	// reference-patch state is invariant across views and hypotheses; cache once
-	RefPatchCache refCache;
-	ComputeRefPatchCache<MODEL>(images[0], p, refCache);
 	RefPixel<MODEL> ref(p);
+	RefPatchCache refCache;
+	refCache.scale = 1;
+	if (MODEL == MODEL_PINHOLE && g_params.patchScales) {
+		const bool hasPrior = GEOM ? planes[idx].w() > 0.f : g_params.sparseDepths != NULL;
+		int scale = PatchScale(images[0], p, hasPrior);
+		if (!GEOM && scale < 0 && !SparsePlane(p, ref.F, -nSizeHalfWindow*scale, planes[idx]))
+			scale = 0;
+		g_params.patchScales[idx] = (int8_t)scale;
+		refCache.scale = abs(scale);
+		if (!refCache.scale) {
+			planes[idx] = Point4::Zero();
+			costs[idx] = FLT_MAX;
+			selectedViews[idx] = 0;
+			return;
+		}
+	}
+	ComputeRefPatchCache<MODEL>(images[0], p, refCache);
 	const auto viewDirection = [&]() { return Point3(ref.F.col(2)); }; // the viewing ray of the pixel
 	// initialize estimate randomly if not set
 	RandState* randState = &randStates[idx];
@@ -997,8 +1186,85 @@ __global__ PATCHMATCHCUDA_LAUNCH_BOUNDS void RedPixelProcess(const cudaTextureOb
 		ProcessPixel<GEOM, MODEL>((const ImagePixels*)textureImages, (const ImagePixels*)textureDepths, planes, lowDepths, costs, (RandState*)randStates, selectedViews, p, iter);
 }
 
+// A larger patch can match a rim across an opening. Test the flat interior
+// under the estimated homography, keeping a margin from its textured boundary.
+__device__ inline bool SupportedPatch(const ImagePixels* images, const ImagePixels* depthImages, const Point2i& p, const Point4& plane, int signedScale)
+{
+	const int scale = abs(signedScale);
+	const float center = FetchRefTexel<MODEL_PINHOLE>(images[0], p.x(), p.y());
+	// Probe just inside the boundary along eight rays. Samples at a fixed radius
+	// can miss the change of visibility of the back surface under a small baseline.
+	static constexpr int2 directions[] = {{0,-1}, {1,-1}, {1,0}, {1,1}, {0,1}, {-1,1}, {-1,0}, {-1,-1}};
+	int extent[8];
+	#pragma unroll
+	for (int k = 0; k < 8; ++k) {
+		const int2 dir = directions[k];
+		// March one pixel at a time so a narrow edge cannot fall between probes.
+		int r = 1;
+		for (; r <= nSizeHalfWindow*scale; ++r) {
+			const float value = FetchRefTexel<MODEL_PINHOLE>(images[0], p.x()+r*dir.x, p.y()+r*dir.y);
+			if (fabsf(value-center) > g_params.flatRange)
+				break;
+		}
+		// Leave a margin both along the ray and across it, including at grazing edges.
+		r -= 1+nSizeStep;
+		if (r > 0) {
+			const int x = p.x()+r*dir.x, y = p.y()+r*dir.y;
+			for (int t = -nSizeStep; t <= nSizeStep; t += 2*nSizeStep)
+				if (fabsf(FetchRefTexel<MODEL_PINHOLE>(images[0], x+t*dir.y, y-t*dir.x)-center) > g_params.flatRange)
+					r = 0;
+		}
+		extent[k] = r;
+	}
+	const RefPixel<MODEL_PINHOLE> ref(p);
+	const Point3 normal(plane.topLeftCorner<3,1>());
+	const Point3 Xref(ref.F.col(2)*plane.w());
+	const float radius = float(nSizeHalfWindow*scale);
+	if (!PatchFacesPlane(ref.F, normal, radius))
+		return false;
+	bool supported = false;
+	int agreeing = 0, conflicts = 0;
+	for (int id = 1; id <= g_params.nNumViews; ++id) {
+		const ModelView& view = g_views[id];
+		const PinholeModel camera(g_cameras[id].Model<PinholeModel>());
+		const Matrix3 M = SEACAVE::PlanePatchWarp(ref.camera, camera, view.R, view.t, normal, Xref, p.cast<float>());
+		if (!PatchInside(M, g_cameras[id], radius))
+			continue;
+		const float u = M(0,2)/M(2,2)+0.5f, v = M(1,2)/M(2,2)+0.5f;
+		if (g_params.bGeomConsistency && depthImages[id-1]) {
+			const float d = tex2D<float>(depthImages[id-1], u, v);
+			const float expected = (view.R * Xref + view.t).z();
+			if (d > 0 && d < expected*(1.f-g_params.depthTolerance))
+				continue; // occluded
+			// A single bad depth should not erase a sparse plane across all
+			// other views. Keep testing the interior in the dissenting view.
+			if (d > expected*(1.f+g_params.depthTolerance)) {
+				if (signedScale > 0 || ++conflicts > 1)
+					return false;
+			} else if (d > 0.f) {
+				++agreeing;
+			}
+		}
+		const float target = tex2D<float>(images[id], u, v);
+		#pragma unroll
+		for (int k = 0; k < 8; ++k) {
+			if (extent[k] <= 0)
+				continue;
+			const int2 dir = directions[k];
+			const Point3 q = M * Point3(dir.x*extent[k], dir.y*extent[k], 1.f);
+			const float value = tex2D<float>(images[id], q.x()/q.z()+0.5f, q.y()/q.z()+0.5f);
+			// Allow two additional gray levels for interpolation at the warped samples.
+			if (fabsf(value-target) > g_params.flatRange+2.f/255.f)
+				return false;
+			supported = true;
+		}
+	}
+	return supported && (!conflicts || agreeing >= g_params.nInitTopK);
+}
+
 // filter depth/normals
-__global__ void FilterPlanes(Point4* planes, float* costs, unsigned* selectedViews, int width, int height)
+template <bool ADAPTIVE>
+__global__ void FilterPlanes(const ImagePixels* images, const ImagePixels* depthImages, Point4* planes, float* costs, unsigned* selectedViews, int width, int height)
 {
 	const Point2i p = GetThreadIndex2();
 	if (p.x() >= width || p.y() >= height)
@@ -1006,9 +1272,11 @@ __global__ void FilterPlanes(Point4* planes, float* costs, unsigned* selectedVie
 	const int idx = Point2Idx(p, width);
 	// filter estimates if the score is not good enough
 	Point4& plane = planes[idx];
-	float conf = costs[idx];
-	if (plane.w() <= 0 || conf >= g_params.fThresholdKeepCost) {
-		conf = 0;
+	const int scale = ADAPTIVE ? g_params.patchScales[idx] : 1;
+	if (plane.w() <= 0 || costs[idx] >= g_params.fThresholdKeepCost ||
+		(abs(scale) > 1 && !SupportedPatch(images, depthImages, p, plane, scale))) {
+		if constexpr (ADAPTIVE)
+			costs[idx] = fBadCost; // the host converts cost to 1-cost, even on a discarded plane
 		plane = Point4::Zero();
 		selectedViews[idx] = 0;
 	}
@@ -1088,8 +1356,12 @@ __host__ void PatchMatch::RunCUDA(float* ptrCostMap, uint32_t* ptrViewsMap)
 	#undef LAUNCH_GEOM
 	#undef LAUNCH_MODEL
 
-	if (params.fThresholdKeepCost > 0)
-		FilterPlanes<<<gridSizeFull, blockSize, 0, cudaStream>>>(cudaDepthNormalEstimates, cudaDepthNormalCosts, cudaSelectedViews, width, height);
+	if (params.fThresholdKeepCost > 0) {
+		if (params.patchScales)
+			FilterPlanes<true><<<gridSizeFull, blockSize, 0, cudaStream>>>(cudaTextureImages, cudaTextureDepths, cudaDepthNormalEstimates, cudaDepthNormalCosts, cudaSelectedViews, width, height);
+		else
+			FilterPlanes<false><<<gridSizeFull, blockSize, 0, cudaStream>>>(NULL, NULL, cudaDepthNormalEstimates, cudaDepthNormalCosts, cudaSelectedViews, width, height);
+	}
 
 	cudaMemcpyAsync(depthNormalEstimates, cudaDepthNormalEstimates, sizeof(Point4) * width * height, cudaMemcpyDeviceToHost, cudaStream);
 	if (ptrCostMap)

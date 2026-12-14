@@ -294,6 +294,12 @@ void PatchMatch::EstimateDepthMap(const PlatformArr& platforms, DepthData& depth
 		textureDepths.resize(params.nNumViews);
 	}
 	const int maxPixelViews(MINF(params.nNumViews, 4));
+	const bool adaptive = !params.sphericalViews && OPTDENSE::nPatchMatchCUDAFlatRange >= 0;
+	// Retain the original projections across pyramid levels. Interpolated depths
+	// and artificial corner points cannot independently support a one-sided match.
+	cv::Mat sparseDepths;
+	if (adaptive && !params.bGeomConsistency && OPTDENSE::bInitSparse && !OPTDENSE::bAddCorners && OPTDENSE::nMinViewsTrustPoint >= 2)
+		sparseDepths = depthData.depthMap;
 	// the ignore mask of the reference (with the validity mask of an image undistorted on read), at the
 	// resolution of the estimate: applied to it at the end, and before the fused confidence recalibration
 	BitMatrix mask;
@@ -459,6 +465,20 @@ void PatchMatch::EstimateDepthMap(const PlatformArr& platforms, DepthData& depth
 			CUDA_CHECK(cudaMemcpyAsync(cudaLowDepths, depthData.depthMap.ptr<float>(), sizeof(float) * depthData.depthMap.size().area(), cudaMemcpyHostToDevice, cudaStream));
 		}
 
+		if (adaptive) {
+			// Allow rounding in normalized luminance, preserving exact equality at zero.
+			const int range = MINF(OPTDENSE::nPatchMatchCUDAFlatRange, 255);
+			params.flatRange = range ? range/255.f + FLT_EPSILON : 0.f;
+			params.depthTolerance = OPTDENSE::fDepthDiffThreshold;
+			CUDA_CHECK(cudaMallocAsync((void**)&params.patchScales, size.area(), cudaStream));
+			if (scaleNumber == 0 && !sparseDepths.empty()) {
+				ASSERT(sparseDepths.isContinuous() && sparseDepths.size() == size);
+				const size_t bytes = size.area()*sizeof(float);
+				CUDA_CHECK(cudaMallocAsync((void**)&params.sparseDepths, bytes, cudaStream));
+				CUDA_CHECK(cudaMemcpyAsync(params.sparseDepths, sparseDepths.data, bytes, cudaMemcpyHostToDevice, cudaStream));
+			}
+		}
+
 		// run CUDA patch-match: GPU-side event chains successive workers'
 		// kernel sequences so the next worker's __constant__ writes wait for
 		// the previous worker's kernels to finish reading them. Host mutex
@@ -480,6 +500,14 @@ void PatchMatch::EstimateDepthMap(const PlatformArr& platforms, DepthData& depth
 		CUDA_CHECK(cudaGetLastError());
 		if (params.bLowResProcessed)
 			CUDA_CHECK(cudaFreeAsync(cudaLowDepths, cudaStream));
+		if (params.sparseDepths) {
+			CUDA_CHECK(cudaFreeAsync(params.sparseDepths, cudaStream));
+			params.sparseDepths = NULL;
+		}
+		if (params.patchScales) {
+			CUDA_CHECK(cudaFreeAsync(params.patchScales, cudaStream));
+			params.patchScales = NULL;
+		}
 
 		// resident-buffer reuse: recalibrate the confidence as a true extension of the last
 		// geometric-consistency iteration, reading the final reference depth+normal

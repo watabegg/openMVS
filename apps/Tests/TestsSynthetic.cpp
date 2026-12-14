@@ -33,6 +33,7 @@
 #include "../../libs/Math/Camera/CameraUndistort.h"
 #include "Tests.h"
 #include "TestsSynthetic.h"
+#include <bitset>
 #include <chrono>
 #include <fstream>
 #ifdef _USE_METAL
@@ -543,6 +544,8 @@ bool MVS::SynthBuildScene(const SynthViewArr& views, const IIndexArr& viewIDs, c
 		const EMat3 Rt(EMat3(view.camera.R).transpose());
 		for (int r = pointStep/2; r < view.camera.height; r += pointStep) {
 			for (int c = pointStep/2; c < view.camera.width; c += pointStep) {
+				if (view.depthMap(r, c) <= 0)
+					continue; // no sparse observation at this pixel
 				const EVec3 X(EVec3(view.camera.C) + Rt*(view.camera.Ray(EVec2(c, r))*(double)view.depthMap(r, c)));
 				PointCloud::ViewArr pointViews;
 				FOREACH(j, viewIDs) {
@@ -868,6 +871,7 @@ struct SynthDenseOptions {
 	unsigned maxViews = 0; // neighbor views of a depth-map
 	unsigned maxThreads = 0;
 	bool gpu = false; // GPU PatchMatch (CUDA, or Metal on Apple); the caller checks SynthGPUAvailable()
+	int flatRange = -1;
 	unsigned fusionFilter = OPTDENSE::FUSE_DENSEFILTER; // OPTDENSE::nFuseFilter
 	Point3 translation = Point3::ZERO; // the scene is moved by it before the reconstruction
 };
@@ -908,6 +912,7 @@ static bool SynthDense(const SynthViewArr& views, const IIndexArr& viewIDs, cons
 	if (options.maxViews)
 		OPTDENSE::nMaxViews = OPTDENSE::nNumViews = options.maxViews;
 	OPTDENSE::nFuseFilter = options.fusionFilter;
+	OPTDENSE::nPatchMatchCUDAFlatRange = options.flatRange;
 	const auto t0(std::chrono::steady_clock::now());
 	if (!scene.DenseReconstruction(fusionMode)) {
 		VERBOSE("ERROR: synthetic scene: dense reconstruction failed!");
@@ -1238,6 +1243,142 @@ static bool SynthMixedRun(int panoWidth, const SynthDenseOptions& options, Depth
 		backend, numFaces, camera.width, camera.height, viewIDs.size() - numFaces, seconds, evaluator.Print().c_str());
 	return true;
 }
+
+#ifdef _USE_CUDA
+static bool SynthLowTextureProbe(int firstTrackRow, uint32_t noiseSeed)
+{
+	// Nine parallel cameras. The shifts are integral pixels at both z=4 and z=8. In the
+	// central view a painted square and a hole revealing the back plane look alike.
+	constexpr int width = 256, height = 192, paint = 120, hole = 196, mid = height/2, halfSide = 16;
+	const auto inside = [](int x, int y, int cx) { return ABS(x-cx) <= halfSide && ABS(y-mid) <= halfSide; };
+	SynthViewArr views;
+	IIndexArr ids;
+	for (int i = 0; i < 9; ++i) {
+		const int dx = 16*(i%3-1), dy = 16*(i/3-1);
+		ids.push_back(i);
+		SynthView& view = views.AddEmpty();
+		view.name = String::FormatString("plate%d", i);
+		view.pano = i;
+		view.face = 0;
+		view.camera.model = CameraModelType::PINHOLE;
+		view.camera.width = width;
+		view.camera.height = height;
+		view.camera.pinhole = Pinhole<double>{256, 256, (width-1)*0.5, (height-1)*0.5};
+		view.camera.R = Matrix3x3::IDENTITY;
+		view.camera.C = Point3(dx/64., dy/64., 0.);
+		view.depthMap.create(height, width);
+		view.image.create(height, width);
+		for (int r = 0; r < height; ++r) {
+			for (int c = 0; c < width; ++c) {
+				const bool back = inside(c+dx, r+dy, hole);
+				const int x = c+(back ? dx/2 : dx), y = r+(back ? dy/2 : dy);
+				const bool gray = x+y < 160 || inside(x, y, back ? hole : paint);
+				const uint8_t level = gray ? uint8_t(86+5*SynthLattice(c,r,i,noiseSeed)) : uint8_t(10+236*SynthLattice(x,y,back,7));
+				view.image(r,c) = Pixel8U(level, level, level);
+				// This map seeds sparse tracks only. The upper gray band is empty.
+				// The lower band has tracks every 16 pixels. The two gray squares have none.
+				const bool seeded = !gray || (x+y < 160 && y >= firstTrackRow && (x-4)%16 == 0 && (y-firstTrackRow)%16 == 0);
+				view.depthMap(r,c) = seeded ? (back ? 8.f : 4.f) : 0.f;
+			}
+		}
+	}
+	constexpr int radius = 9, side = 2*radius+1, area = 9*side*side, band = 9*24*8;
+	const int covered = 9*(104-MAXF(80,firstTrackRow))*8;
+	struct Counts {
+		int empty = 0, wrongPlane = 0, wrong = 0, flat = 0, wrongFlat = 0;
+		std::bitset<band> plane, supported;
+		std::bitset<area> paint;
+	};
+	const auto measure = [&](int range, Counts& counts) {
+		SynthDenseOptions options;
+		options.gpu = true;
+		options.flatRange = range;
+		double seconds;
+		return SynthDense(views, ids, options, 1, seconds, [&](const Scene& scene) {
+			for (const Image& image: scene.images) {
+				DMapFile dmap;
+				if (!dmap.Load(ComposeDepthFilePath(image.ID, "dmap"), false))
+					return false;
+				const DepthMap& depth = dmap.depthMap;
+				if (depth.cols != width || depth.rows != height || !cv::checkRange(depth, true, NULL, 0))
+					return false;
+				const int dx = int(views[image.ID].camera.C.x*64), dy = int(views[image.ID].camera.C.y*64);
+				// The same diagonal edge borders empty space above and a supported surface below.
+				for (int y = 40; y < 64; ++y) {
+					for (int d = 10; d < 18; ++d) {
+						const int x = 160-y-d;
+						counts.empty += depth(y-dy,x-dx) > 0;
+						const float z = depth(y+40-dy,x-40-dx);
+						const bool hit = ABS(z-4.f) < 0.04f;
+						const int index = (int(image.ID)*24+y-40)*8+d-10;
+						counts.plane[index] = hit;
+						counts.supported[index] = y+40 >= firstTrackRow && hit;
+						counts.wrongPlane += z > 0 && !hit;
+					}
+				}
+				for (int y = -radius; y <= radius; ++y) {
+					for (int x = -radius; x <= radius; ++x) {
+						const int index = (int(image.ID)*side+y+radius)*side+x+radius;
+						counts.paint[index] = ABS(depth(mid+y-dy,paint+x-dx)-4.f) < 0.04f;
+						const float z = depth(mid+y-dy,hole+x-dx);
+						const bool wrong = z > 0 && ABS(z-8.f) >= 0.08f;
+						counts.wrong += wrong;
+						// The back plane moves by half the shift. Track the subset whose
+						// entire native 9x9 patch sees the gray square, independently of the estimate.
+						if (ABS(x-dx/2) <= halfSide-4 && ABS(y-dy/2) <= halfSide-4) {
+							++counts.flat;
+							counts.wrongFlat += wrong;
+						}
+					}
+				}
+			}
+			VERBOSE("SyntheticLowTextureGPUTest range %d coverage: %d/%d correct from first track row, %d/%d wrong on plane",
+				range, int(counts.supported.count()), covered, counts.wrongPlane, band);
+			VERBOSE("SyntheticLowTextureGPUTest range %d: %d/%d empty, %d/%d correct on plane, %d/%d correct on paint, %d/%d wrong in hole (%d/%d flat)",
+				range, counts.empty, band, int(counts.plane.count()), band, int(counts.paint.count()), area, counts.wrong, area, counts.wrongFlat, counts.flat);
+			return true;
+		});
+	};
+	Counts baseline, adaptive;
+	if (!measure(-1, baseline) || !measure(4, adaptive))
+		return false;
+	// No constant grids in this noisy scene. Enabling exact-only support
+	// must not change native matches, even when all view weights vanish.
+	if (firstTrackRow == 84 && noiseSeed == 5) {
+		Counts exact;
+		if (!measure(0, exact) || exact.plane != baseline.plane || exact.paint != baseline.paint ||
+			exact.empty != baseline.empty || exact.wrongPlane != baseline.wrongPlane ||
+			exact.wrong != baseline.wrong || exact.wrongFlat != baseline.wrongFlat)
+			return false;
+	}
+	// Count the same pixels in both runs. New hits cannot compensate for lost ones.
+	const size_t kept = (adaptive.supported & baseline.supported).count();
+	const size_t keptPaint = (adaptive.paint & baseline.paint).count();
+	VERBOSE("SyntheticLowTextureGPUTest seed %u row %d retained: %d/%d on plane, %d/%d from first track row, %d/%d on paint",
+		noiseSeed, firstTrackRow, int((adaptive.plane & baseline.plane).count()), int(baseline.plane.count()),
+		int(kept), int(baseline.supported.count()), int(keptPaint), int(baseline.paint.count()));
+	return adaptive.empty < 0.01*band && adaptive.wrongPlane < 0.01*band &&
+		adaptive.supported.count() >= 0.9*covered && kept >= 0.99*baseline.supported.count() &&
+		adaptive.paint.count() >= 0.9*area && keptPaint >= 0.99*baseline.paint.count() &&
+		adaptive.wrongFlat < 0.05*adaptive.flat && adaptive.wrong <= baseline.wrong;
+}
+
+bool MVS::SyntheticLowTextureGPUTest(bool forceCPU)
+{
+	if (forceCPU || !SynthGPUAvailable()) {
+		VERBOSE("SyntheticLowTextureGPUTest skipped: no GPU");
+		return true;
+	}
+	// Shift the sparse grid by half a cell, keeping the images and probes fixed.
+	// Rows 80..103 all follow the first track in the second run. In the first, rows
+	// 80..83 precede every track in the gray band, so only errors are gated there.
+	if (!SynthLowTextureProbe(84, 5) || !SynthLowTextureProbe(76, 5))
+		return false;
+	// This noise realization can put a deeper match in one view of the plane.
+	// It must not veto the other views' consistent estimates.
+	return SynthLowTextureProbe(84, 105);
+}
+#endif
 
 bool MVS::SyntheticMixedGPUTest(bool forceCPU)
 {

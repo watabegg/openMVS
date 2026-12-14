@@ -258,6 +258,10 @@ int main(int argc, LPCTSTR* argv)
 				return false;
 			if (!MVS::SyntheticMixedGPUTest(forceCPU))
 				return false;
+			#ifdef _USE_CUDA
+			if (!MVS::SyntheticLowTextureGPUTest(forceCPU))
+				return false;
+			#endif
 			if (!MVS::GPUConfidenceTest(forceCPU))
 				return false;
 			if (!MVS::SyntheticSphericalFusionTest())

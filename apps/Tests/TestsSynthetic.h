@@ -192,6 +192,11 @@ bool SyntheticSphericalGPUTest(bool forceCPU);
 // held to the CPU accuracy on the same views; skipped without a GPU
 bool SyntheticMixedGPUTest(bool forceCPU);
 
+#ifdef _USE_CUDA
+// Pinhole PatchMatch on noisy paint, an opening of the same color and a single diagonal edge.
+bool SyntheticLowTextureGPUTest(bool forceCPU);
+#endif
+
 // the confidence recalibration on the GPU (CUDA, or Metal on Apple) against the CPU sweep on the same
 // inputs; skipped without a GPU
 bool GPUConfidenceTest(bool forceCPU);

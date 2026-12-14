@@ -171,6 +171,7 @@ extern MVS_API bool bEstimateConfidenceGPU; // when GPU (CUDA or Metal) estimati
 extern MVS_API unsigned nEstimationIters;
 extern MVS_API unsigned nEstimationGeometricIters;
 extern MVS_API unsigned nPatchMatchCUDAInstances;
+extern MVS_API int nPatchMatchCUDAFlatRange;
 extern MVS_API float fEstimationGeometricWeight;
 extern MVS_API unsigned nRandomIters;
 extern MVS_API unsigned nRandomMaxScale;

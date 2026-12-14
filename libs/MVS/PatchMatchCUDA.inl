@@ -77,6 +77,10 @@ public:
 		float fSinSqWarpMaxElevation = 0; // squared sine of the target elevation above which the exact warp replaces the tangent-plane one
 		const float2* refTrig = NULL; // equirectangular reference: (sin,cos) of each column's longitude, then of each row's elevation
 		float fCosMinViewAngle = 0; // the view gate of the kernels with a spherical view: cos(OPTDENSE::fMinAngle)
+		int8_t* patchScales = NULL; // pinhole: 0 unsupported, 1 native, 2/4/8/12 expanded, negative for a single edge
+		float* sparseDepths = NULL; // projected sparse points at the finest photometric level
+		float flatRange = 0;
+		float depthTolerance = 0;
 	};
 
 public:
@@ -123,9 +127,9 @@ public:
 	std::vector<cudaArray_t> cudaImageArrays;
 	std::vector<cudaArray_t> cudaDepthArrays;
 	cudaTextureObject_t* cudaTextureImages;
-	cudaTextureObject_t* cudaTextureDepths;
+	cudaTextureObject_t* cudaTextureDepths = NULL;
 	Point4* cudaDepthNormalEstimates;
-	float* cudaLowDepths;
+	float* cudaLowDepths = NULL;
 	float* cudaDepthNormalCosts;
 	curandState* cudaRandStates;
 	uint32_t* cudaSelectedViews;
